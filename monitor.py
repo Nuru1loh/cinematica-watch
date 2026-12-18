@@ -38,7 +38,8 @@ BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 CHAT_IDS = [c.strip() for c in os.getenv("TELEGRAM_CHAT_IDS", "").split(",") if c.strip()]
 STATE_PATH = Path(os.getenv("STATE_FILE", "state.json"))
 OUT_DIR = Path("out")
-LOOP_SECONDS = int(os.getenv("LOOP_SECONDS", "180"))
+LOOP_SECONDS = int(os.getenv("LOOP_SECONDS", "120"))
+HEARTBEAT_HOURS = float(os.getenv("HEARTBEAT_HOURS", "8"))
 TICKET_ALERT_REPEATS = 8  # bilet topilsa, shuncha marta (har tekshiruvda) qayta xabar beradi
 
 BUY_WORDS = [
@@ -162,14 +163,23 @@ def evaluate(home, movie):
 # --------------------------------------------------------------------------
 # Telegram
 # --------------------------------------------------------------------------
-def tg_send(text: str, photo: Path | None = None) -> bool:
+def tg_send(text: str, photo: Path | None = None, animation: Path | None = None, silent: bool = False) -> bool:
     if not BOT_TOKEN or not CHAT_IDS:
         print("!! TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_IDS o'rnatilmagan", file=sys.stderr)
         return False
     ok = True
     for chat in CHAT_IDS:
         try:
-            if photo and photo.exists():
+            quiet = {"disable_notification": "true"} if silent else {}
+            if animation and animation.exists():
+                with animation.open("rb") as f:
+                    r = requests.post(
+                        f"https://api.telegram.org/bot{BOT_TOKEN}/sendAnimation",
+                        data={"chat_id": chat, "caption": text[:1000], **quiet},
+                        files={"animation": f},
+                        timeout=60,
+                    )
+            elif photo and photo.exists():
                 with photo.open("rb") as f:
                     r = requests.post(
                         f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto",
@@ -347,12 +357,16 @@ def once(debug=False):
             OUT_DIR / "home.png",
         )
 
-    # Sutkada bir marta "tirikman" xabari
-    if now - st.get("last_heartbeat", 0) > 24 * 3600:
+    # Har HEARTBEAT_HOURS soatda "tirikman" GIF xabari (ovozsiz)
+    if now - st.get("last_heartbeat", 0) > HEARTBEAT_HOURS * 3600:
         st["last_heartbeat"] = now
-        tg_send("💚 Kuzatuvchi ishlayapti. Hozircha: " + (
-            "film ro'yxatda, bilet yo'q" if res["listed"] and not res["tickets"]
-            else "film hali saytda yo'q"))
+        tg_send(
+            "💚 Kuzatuvchi ishlayapti. Hozircha: " + (
+                "film ro'yxatda, bilet yo'q" if res["listed"] and not res["tickets"]
+                else "film hali saytda yo'q"),
+            animation=Path(__file__).with_name("heartbeat.gif"),
+            silent=True,
+        )
     save_state(st)
 
 
@@ -361,11 +375,20 @@ def main():
     ap.add_argument("--test", action="store_true")
     ap.add_argument("--loop", action="store_true")
     ap.add_argument("--debug", action="store_true")
+    ap.add_argument("--loop-for", type=int, default=0, help="shuncha soniya davomida har LOOP_SECONDS da tekshiradi")
     a = ap.parse_args()
 
     if a.test:
         ok = tg_send("✅ Test: Telegram ulanishi ishlayapti. Kuzatuvchi tayyor.")
         sys.exit(0 if ok else 1)
+    if a.loop_for:
+        end = time.time() + a.loop_for
+        while True:
+            once(a.debug)
+            if time.time() + LOOP_SECONDS >= end:
+                break
+            time.sleep(LOOP_SECONDS)
+        return
     if a.loop:
         while True:
             once(a.debug)
