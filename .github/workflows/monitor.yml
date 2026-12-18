@@ -2,7 +2,7 @@ name: cinematica-watch
 
 on:
   schedule:
-    - cron: "*/5 * * * *"   # har 5 daqiqada (GitHub minimal oralig'i)
+    - cron: "17 * * * *"   # zaxira: zanjir uzilib qolsa, har soatda qayta boshlaydi
   workflow_dispatch:         # qo'lda ishga tushirish tugmasi
 
 concurrency:
@@ -11,15 +11,16 @@ concurrency:
 
 permissions:
   contents: read
+  actions: write
 
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 350
     env:
       TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
       TELEGRAM_CHAT_IDS: ${{ secrets.TELEGRAM_CHAT_IDS }}
-      KEYWORDS: ${{ vars.KEYWORDS || 'doomsday,судный день,qiyomat' }}
+      KEYWORDS: ${{ vars.KEYWORDS }}
     steps:
       - uses: actions/checkout@v4
 
@@ -45,8 +46,8 @@ jobs:
           key: state-${{ github.run_id }}
           restore-keys: state-
 
-      - name: Saytni tekshirish
-        run: python monitor.py --debug
+      - name: Saytni 5.5 soat davomida har 2 daqiqada tekshirish
+        run: python monitor.py --debug --loop-for 19800
 
       - name: Debug fayllar (skrinshot va h.k.)
         if: always()
@@ -56,3 +57,9 @@ jobs:
           path: out/
           retention-days: 1
           if-no-files-found: ignore
+
+      - name: Keyingi runni ishga tushirish (zanjir)
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run monitor.yml --ref main --repo ${{ github.repository }}
