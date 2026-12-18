@@ -1,0 +1,351 @@
+#!/usr/bin/env python3
+"""
+Cinematica.uz kuzatuvchi: "Avengers: Doomsday" filmi saytda paydo bo'lsa va
+bilet (seans) sotuvga chiqsa, Telegram orqali darhol xabar beradi.
+
+Ishlatish:
+  python monitor.py --test        # Telegram ishlayotganini tekshirish
+  python monitor.py               # bir marta tekshirish (GitHub Actions shuni chaqiradi)
+  python monitor.py --loop        # o'z kompyuter/serveringizda doimiy ishlatish (har 3 daqiqada)
+  python monitor.py --debug       # nima ko'rinayotganini out/ papkaga yozadi
+
+Sozlamalar (muhit o'zgaruvchilari):
+  TELEGRAM_BOT_TOKEN   BotFather bergan token
+  TELEGRAM_CHAT_IDS    chat id (bir nechta bo'lsa vergul bilan: "123,456")
+  KEYWORDS             qidiriladigan so'zlar, vergul bilan (standart: doomsday,судный день,qiyomat)
+  SITE_URL             standart https://cinematica.uz/
+"""
+import argparse
+import json
+import os
+import re
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+import requests
+
+SITE_URL = os.getenv("SITE_URL", "https://cinematica.uz/")
+KEYWORDS = [
+    k.strip().lower()
+    for k in os.getenv("KEYWORDS", "doomsday,судный день,qiyomat").split(",")
+    if k.strip()
+]
+BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
+CHAT_IDS = [c.strip() for c in os.getenv("TELEGRAM_CHAT_IDS", "").split(",") if c.strip()]
+STATE_PATH = Path(os.getenv("STATE_FILE", "state.json"))
+OUT_DIR = Path("out")
+LOOP_SECONDS = int(os.getenv("LOOP_SECONDS", "180"))
+TICKET_ALERT_REPEATS = 8  # bilet topilsa, shuncha marta (har tekshiruvda) qayta xabar beradi
+
+BUY_WORDS = [
+    "купить билет", "купить", "выбрать место", "забронировать",
+    "sotib olish", "bilet olish", "chipta", "buy ticket", "book now",
+]
+SESSION_KEY_RE = re.compile(r"session|seance|seans|showtime|schedule|sеанс|расписан", re.I)
+TIME_RE = re.compile(r"(?<!\d)(?:[01]?\d|2[0-3]):[0-5]\d(?!\d)")
+
+
+# --------------------------------------------------------------------------
+# Aniqlash mantig'i (brauzersiz, sinash oson)
+# --------------------------------------------------------------------------
+def has_keyword(text: str) -> bool:
+    t = (text or "").lower()
+    return any(k in t for k in KEYWORDS)
+
+
+def snippet(text: str, width: int = 160) -> str:
+    t = text or ""
+    low = t.lower()
+    for k in KEYWORDS:
+        i = low.find(k)
+        if i != -1:
+            s = t[max(0, i - width // 2): i + width // 2]
+            return re.sub(r"\s+", " ", s).strip()
+    return ""
+
+
+def _nonempty(v) -> bool:
+    return bool(v) and v not in ("null", "[]", "{}", "0")
+
+
+def json_has_sessions(node) -> bool:
+    """JSON ichida bo'sh bo'lmagan 'sessions/seans/showtimes/schedule' kalitlari bormi."""
+    if isinstance(node, dict):
+        for k, v in node.items():
+            if SESSION_KEY_RE.search(str(k)) and _nonempty(v):
+                return True
+            if json_has_sessions(v):
+                return True
+    elif isinstance(node, list):
+        return any(json_has_sessions(x) for x in node)
+    return False
+
+
+def movie_nodes(node, out=None):
+    """Matni kalit so'zni o'z ichiga olgan eng chuqur dict'larni (film obyektlarini) yig'adi."""
+    if out is None:
+        out = []
+    if isinstance(node, dict):
+        child_hit = False
+        for v in node.values():
+            if isinstance(v, (dict, list)):
+                before = len(out)
+                movie_nodes(v, out)
+                child_hit = child_hit or len(out) > before
+        if not child_hit:
+            flat = json.dumps(node, ensure_ascii=False)
+            if has_keyword(flat):
+                out.append(node)
+    elif isinstance(node, list):
+        for x in node:
+            movie_nodes(x, out)
+    return out
+
+
+def parse_json_bodies(bodies):
+    parsed = []
+    for url, text in bodies:
+        try:
+            parsed.append((url, json.loads(text)))
+        except Exception:
+            pass
+    return parsed
+
+
+def evaluate(home, movie):
+    """
+    home / movie: {"text": str, "bodies": [(url, text)], "url": str} yoki None.
+    Natija: {"listed": bool, "tickets": bool, "evidence": str, "reason": str}
+    """
+    listed = False
+    evidence = ""
+    for src in (home, movie):
+        if not src:
+            continue
+        if has_keyword(src["text"]) or any(has_keyword(b[1]) for b in src["bodies"]):
+            listed = True
+            evidence = evidence or snippet(src["text"]) or next(
+                (snippet(b[1]) for b in src["bodies"] if has_keyword(b[1])), ""
+            )
+
+    tickets, reason = False, ""
+
+    # 1) Bosh sahifadagi JSON: film obyekti ichida seanslar bormi
+    if home:
+        for url, data in parse_json_bodies(home["bodies"]):
+            for node in movie_nodes(data):
+                if json_has_sessions(node):
+                    tickets, reason = True, f"API javobida film seanslari bor ({url})"
+                    break
+            if tickets:
+                break
+
+    # 2) Film sahifasi: JSON da seanslar yoki matnda vaqt + "sotib olish" tugmasi
+    if not tickets and movie:
+        for url, data in parse_json_bodies(movie["bodies"]):
+            if json_has_sessions(data):
+                tickets, reason = True, f"Film sahifasi API sida seanslar bor ({url})"
+                break
+        if not tickets:
+            low = movie["text"].lower()
+            times = TIME_RE.findall(movie["text"])
+            if times and any(w in low for w in BUY_WORDS):
+                tickets, reason = True, f"Film sahifasida seans vaqtlari ({', '.join(times[:4])}) va sotib olish tugmasi bor"
+
+    return {"listed": listed, "tickets": tickets, "evidence": evidence, "reason": reason}
+
+
+# --------------------------------------------------------------------------
+# Telegram
+# --------------------------------------------------------------------------
+def tg_send(text: str, photo: Path | None = None) -> bool:
+    if not BOT_TOKEN or not CHAT_IDS:
+        print("!! TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_IDS o'rnatilmagan", file=sys.stderr)
+        return False
+    ok = True
+    for chat in CHAT_IDS:
+        try:
+            if photo and photo.exists():
+                with photo.open("rb") as f:
+                    r = requests.post(
+                        f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto",
+                        data={"chat_id": chat, "caption": text[:1000]},
+                        files={"photo": f},
+                        timeout=30,
+                    )
+            else:
+                r = requests.post(
+                    f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
+                    data={"chat_id": chat, "text": text, "disable_web_page_preview": "true"},
+                    timeout=30,
+                )
+            if not r.ok:
+                ok = False
+                print(f"!! Telegram xatosi ({chat}): {r.status_code} {r.text[:200]}", file=sys.stderr)
+        except Exception as e:
+            ok = False
+            print(f"!! Telegram yuborilmadi ({chat}): {e}", file=sys.stderr)
+    return ok
+
+
+# --------------------------------------------------------------------------
+# Brauzer orqali sahifani olish
+# --------------------------------------------------------------------------
+def load(page, url, shot: Path | None = None):
+    responses = []
+    page.on(
+        "response",
+        lambda r: responses.append(r)
+        if r.request.resource_type in ("xhr", "fetch") else None,
+    )
+    page.goto(url, wait_until="networkidle", timeout=60000)
+    page.wait_for_timeout(2500)  # kech yuklanadigan kontent uchun
+    bodies = []
+    for r in responses:
+        try:
+            ct = r.headers.get("content-type", "")
+            if "json" in ct or "text" in ct:
+                bodies.append((r.url, r.text()))
+        except Exception:
+            pass
+    if shot:
+        try:
+            page.screenshot(path=str(shot), full_page=True)
+        except Exception:
+            pass
+    return {"url": page.url, "text": page.inner_text("body"), "bodies": bodies}
+
+
+def find_movie_link(page):
+    """Matni yoki href i kalit so'zni o'z ichiga olgan birinchi havolani topadi."""
+    try:
+        links = page.eval_on_selector_all(
+            "a[href]", "els => els.map(e => ({href: e.href, text: e.innerText || ''}))"
+        )
+    except Exception:
+        return None
+    for l in links:
+        if has_keyword(l["text"]) or has_keyword(l["href"]):
+            return l["href"]
+    return None
+
+
+def run_check(debug=False):
+    from playwright.sync_api import sync_playwright
+
+    OUT_DIR.mkdir(exist_ok=True)
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(args=["--no-sandbox"])
+        ctx = browser.new_context(
+            locale="ru-RU",
+            viewport={"width": 1366, "height": 900},
+            user_agent=(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+            ),
+        )
+        page = ctx.new_page()
+        home = load(page, SITE_URL, OUT_DIR / "home.png")
+        link = find_movie_link(page)
+        movie = None
+        if link:
+            mpage = ctx.new_page()
+            movie = load(mpage, link, OUT_DIR / "movie.png")
+        browser.close()
+
+    result = evaluate(home, movie)
+    result["link"] = link or SITE_URL
+    if debug:
+        (OUT_DIR / "home.txt").write_text(home["text"], encoding="utf-8")
+        (OUT_DIR / "home_api_urls.txt").write_text("\n".join(u for u, _ in home["bodies"]), encoding="utf-8")
+        if movie:
+            (OUT_DIR / "movie.txt").write_text(movie["text"], encoding="utf-8")
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        print("API so'rovlari:", *[u for u, _ in home["bodies"]], sep="\n  ")
+    return result
+
+
+# --------------------------------------------------------------------------
+# Holat va asosiy oqim
+# --------------------------------------------------------------------------
+def load_state():
+    try:
+        return json.loads(STATE_PATH.read_text())
+    except Exception:
+        return {"listed_notified": False, "ticket_alerts": 0, "fails": 0, "fail_notified": False, "last_heartbeat": 0}
+
+
+def save_state(s):
+    STATE_PATH.write_text(json.dumps(s))
+
+
+def once(debug=False):
+    st = load_state()
+    now = time.time()
+    try:
+        res = run_check(debug)
+        st["fails"] = 0
+        if st.get("fail_notified"):
+            tg_send("✅ Kuzatuvchi yana ishlayapti, sayt ochilmoqda.")
+            st["fail_notified"] = False
+    except Exception as e:
+        st["fails"] = st.get("fails", 0) + 1
+        print(f"!! Tekshiruvda xato: {e}", file=sys.stderr)
+        if st["fails"] >= 6 and not st.get("fail_notified"):
+            tg_send(f"⚠️ Kuzatuvchi cinematica.uz ni 6 marta ketma-ket ocha olmadi.\nXato: {str(e)[:300]}")
+            st["fail_notified"] = True
+        save_state(st)
+        return
+
+    stamp = datetime.now(timezone.utc).strftime("%H:%M UTC")
+    print(f"[{stamp}] listed={res['listed']} tickets={res['tickets']} {res['reason']}")
+
+    if res["tickets"]:
+        if st["ticket_alerts"] < TICKET_ALERT_REPEATS:
+            st["ticket_alerts"] += 1
+            tg_send(
+                "🚨🎟 BILETLAR CHIQDI! Avengers: Doomsday\n"
+                f"{res['reason']}\n\nDARHOL OLING: {res['link']}\n"
+                f"(Ogohlantirish {st['ticket_alerts']}/{TICKET_ALERT_REPEATS})",
+                OUT_DIR / "movie.png",
+            )
+        st["listed_notified"] = True
+    elif res["listed"] and not st["listed_notified"]:
+        st["listed_notified"] = True
+        tg_send(
+            "👀 Avengers: Doomsday cinematica.uz da PAYDO BO'LDI, lekin seans/bilet hali aniqlanmadi.\n"
+            f"Qarang: {res['link']}\n\n«{res['evidence']}»\n\n"
+            "Men kuzatishda davom etaman, bilet aniqlansa alohida xabar beraman.",
+            OUT_DIR / "home.png",
+        )
+
+    # Sutkada bir marta "tirikman" xabari
+    if now - st.get("last_heartbeat", 0) > 24 * 3600:
+        st["last_heartbeat"] = now
+        tg_send("💚 Kuzatuvchi ishlayapti. Hozircha: " + (
+            "film ro'yxatda, bilet yo'q" if res["listed"] and not res["tickets"]
+            else "film hali saytda yo'q"))
+    save_state(st)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--test", action="store_true")
+    ap.add_argument("--loop", action="store_true")
+    ap.add_argument("--debug", action="store_true")
+    a = ap.parse_args()
+
+    if a.test:
+        ok = tg_send("✅ Test: Telegram ulanishi ishlayapti. Kuzatuvchi tayyor.")
+        sys.exit(0 if ok else 1)
+    if a.loop:
+        while True:
+            once(a.debug)
+            time.sleep(LOOP_SECONDS)
+    once(a.debug)
+
+
+if __name__ == "__main__":
+    main()

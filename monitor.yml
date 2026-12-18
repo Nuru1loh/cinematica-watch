@@ -1,0 +1,58 @@
+name: cinematica-watch
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"   # har 5 daqiqada (GitHub minimal oralig'i)
+  workflow_dispatch:         # qo'lda ishga tushirish tugmasi
+
+concurrency:
+  group: cinematica-watch
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TELEGRAM_CHAT_IDS: ${{ secrets.TELEGRAM_CHAT_IDS }}
+      KEYWORDS: ${{ vars.KEYWORDS || 'doomsday,судный день,qiyomat' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - run: pip install -r requirements.txt
+
+      - name: Playwright brauzerini keshlash
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: pw-${{ runner.os }}-${{ hashFiles('requirements.txt') }}
+
+      - run: playwright install --with-deps chromium
+
+      - name: Oldingi holatni tiklash
+        uses: actions/cache@v4
+        with:
+          path: state.json
+          key: state-${{ github.run_id }}
+          restore-keys: state-
+
+      - name: Saytni tekshirish
+        run: python monitor.py --debug
+
+      - name: Debug fayllar (skrinshot va h.k.)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: debug
+          path: out/
+          retention-days: 1
+          if-no-files-found: ignore
