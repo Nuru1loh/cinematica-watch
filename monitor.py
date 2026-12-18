@@ -12,7 +12,7 @@ Ishlatish:
 Sozlamalar (muhit o'zgaruvchilari):
   TELEGRAM_BOT_TOKEN   BotFather bergan token
   TELEGRAM_CHAT_IDS    chat id (bir nechta bo'lsa vergul bilan: "123,456")
-  KEYWORDS             qidiriladigan so'zlar, vergul bilan (standart: doomsday,судный день,qiyomat)
+  KEYWORDS             qo'shimcha qidiriladigan so'zlar (standart ro'yxatga qo'shiladi)
   SITE_URL             standart https://cinematica.uz/
 """
 import argparse
@@ -27,11 +27,13 @@ from pathlib import Path
 import requests
 
 SITE_URL = os.getenv("SITE_URL", "https://cinematica.uz/")
-KEYWORDS = [
+# Saytda nomlar qisqartirib yoziladi ("Мстители: Суд..."), shuning uchun qisqa o'zaklar ham bor.
+DEFAULT_KEYWORDS = "doomsday,судный день,мстител,доктор дум,doctor doom,doktor dum,avengers,qasoskor,qiyomat"
+KEYWORDS = sorted({
     k.strip().lower()
-    for k in os.getenv("KEYWORDS", "doomsday,судный день,qiyomat").split(",")
+    for k in (DEFAULT_KEYWORDS + "," + os.getenv("KEYWORDS", "")).split(",")
     if k.strip()
-]
+})
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 CHAT_IDS = [c.strip() for c in os.getenv("TELEGRAM_CHAT_IDS", "").split(",") if c.strip()]
 STATE_PATH = Path(os.getenv("STATE_FILE", "state.json"))
@@ -149,10 +151,10 @@ def evaluate(home, movie):
                 tickets, reason = True, f"Film sahifasi API sida seanslar bor ({url})"
                 break
         if not tickets:
-            low = movie["text"].lower()
+            # Film sahifasida seans vaqt tugmalari (10:50, 14:00 ...) paydo bo'ladi
             times = TIME_RE.findall(movie["text"])
-            if times and any(w in low for w in BUY_WORDS):
-                tickets, reason = True, f"Film sahifasida seans vaqtlari ({', '.join(times[:4])}) va sotib olish tugmasi bor"
+            if len(times) >= 1:
+                tickets, reason = True, f"Film sahifasida seans vaqtlari paydo bo'ldi ({', '.join(times[:5])})"
 
     return {"listed": listed, "tickets": tickets, "evidence": evidence, "reason": reason}
 
@@ -193,7 +195,7 @@ def tg_send(text: str, photo: Path | None = None) -> bool:
 # --------------------------------------------------------------------------
 # Brauzer orqali sahifani olish
 # --------------------------------------------------------------------------
-def load(page, url, shot: Path | None = None):
+def load(page, url, shot: Path | None = None, click_tabs=False):
     responses = []
     page.on(
         "response",
@@ -202,6 +204,15 @@ def load(page, url, shot: Path | None = None):
     )
     page.goto(url, wait_until="networkidle", timeout=60000)
     page.wait_for_timeout(2500)  # kech yuklanadigan kontent uchun
+    if click_tabs:
+        # "Скоро на экранах" (tez orada) bo'limini ochib, uning ichini ham yuklaymiz
+        for label in ("Скоро на экранах", "Tez orada", "Coming soon"):
+            try:
+                page.get_by_text(label, exact=False).first.click(timeout=3000)
+                page.wait_for_timeout(2000)
+                break
+            except Exception:
+                pass
     bodies = []
     for r in responses:
         try:
@@ -215,14 +226,29 @@ def load(page, url, shot: Path | None = None):
             page.screenshot(path=str(shot), full_page=True)
         except Exception:
             pass
-    return {"url": page.url, "text": page.inner_text("body"), "bodies": bodies}
+    # Yashirin bo'limlar va qisqartirilmagan nomlar (title/alt) ham olinadi
+    try:
+        extra = page.evaluate(
+            """() => {
+              const b = document.body.cloneNode(true);
+              b.querySelectorAll('script,style,noscript').forEach(e => e.remove());
+              const attrs = [...document.querySelectorAll('[title],img[alt]')]
+                .map(e => (e.title||'') + ' ' + (e.alt||'')).join('\\n');
+              return b.textContent + '\\n' + attrs;
+            }"""
+        )
+    except Exception:
+        extra = ""
+    return {"url": page.url, "text": page.inner_text("body") + "\n" + extra, "bodies": bodies}
 
 
 def find_movie_link(page):
     """Matni yoki href i kalit so'zni o'z ichiga olgan birinchi havolani topadi."""
     try:
         links = page.eval_on_selector_all(
-            "a[href]", "els => els.map(e => ({href: e.href, text: e.innerText || ''}))"
+            "a[href]",
+            "els => els.map(e => ({href: e.href, text: (e.innerText || '') + ' ' + (e.title || '') + ' ' + "
+            "((e.querySelector('img') || {}).alt || '')}))"
         )
     except Exception:
         return None
@@ -247,7 +273,7 @@ def run_check(debug=False):
             ),
         )
         page = ctx.new_page()
-        home = load(page, SITE_URL, OUT_DIR / "home.png")
+        home = load(page, SITE_URL, OUT_DIR / "home.png", click_tabs=True)
         link = find_movie_link(page)
         movie = None
         if link:
