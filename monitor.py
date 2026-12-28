@@ -212,8 +212,14 @@ def load(page, url, shot: Path | None = None, click_tabs=False):
         lambda r: responses.append(r)
         if r.request.resource_type in ("xhr", "fetch") else None,
     )
-    page.goto(url, wait_until="networkidle", timeout=60000)
-    page.wait_for_timeout(2500)  # kech yuklanadigan kontent uchun
+    # "networkidle" ga umuman tayanmaymiz (sayt doimiy so'rov yuborib tursa hech qachon bo'lmaydi):
+    # sahifa asosiy qismi yuklansa yetadi, keyin tarmoq tinchishini cheklangan vaqt kutamiz.
+    page.goto(url, wait_until="domcontentloaded", timeout=90000)
+    try:
+        page.wait_for_load_state("networkidle", timeout=20000)
+    except Exception:
+        pass
+    page.wait_for_timeout(3000)  # kech yuklanadigan kontent uchun
     if click_tabs:
         # "Скоро на экранах" (tez orada) bo'limini ochib, uning ichini ham yuklaymiz
         for label in ("Скоро на экранах", "Tez orada", "Coming soon"):
