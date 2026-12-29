@@ -28,7 +28,7 @@ import requests
 
 SITE_URL = os.getenv("SITE_URL", "https://cinematica.uz/")
 # Saytda nomlar qisqartirib yoziladi ("Мстители: Суд..."), shuning uchun qisqa o'zaklar ham bor.
-DEFAULT_KEYWORDS = "doomsday,судный день,мстител,доктор дум,doctor doom,doktor dum,avengers,qasoskor,qiyomat"
+DEFAULT_KEYWORDS = "doomsday"  # faqat "Avengers: Doomsday ( ENG)" kuzatiladi; rus tilidagi "Мстители: Доктор Дум" emas
 KEYWORDS = sorted({
     k.strip().lower()
     for k in (DEFAULT_KEYWORDS + "," + os.getenv("KEYWORDS", "")).split(",")
@@ -38,9 +38,9 @@ BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 CHAT_IDS = [c.strip() for c in os.getenv("TELEGRAM_CHAT_IDS", "").split(",") if c.strip()]
 STATE_PATH = Path(os.getenv("STATE_FILE", "state.json"))
 OUT_DIR = Path("out")
-LOOP_SECONDS = int(os.getenv("LOOP_SECONDS", "120"))
+LOOP_SECONDS = int(os.getenv("LOOP_SECONDS", "30"))
 HEARTBEAT_HOURS = float(os.getenv("HEARTBEAT_HOURS", "8"))
-TICKET_ALERT_REPEATS = 8  # bilet topilsa, shuncha marta (har tekshiruvda) qayta xabar beradi
+TICKET_ALERT_REPEATS = 12  # tekshiruv tezlashgani uchun ko'proq takror (~15 daqiqa)
 
 BUY_WORDS = [
     "купить билет", "купить", "выбрать место", "забронировать",
@@ -258,8 +258,8 @@ def load(page, url, shot: Path | None = None, click_tabs=False):
     return {"url": page.url, "text": page.inner_text("body") + "\n" + extra, "bodies": bodies}
 
 
-def find_movie_link(page):
-    """Matni yoki href i kalit so'zni o'z ichiga olgan birinchi havolani topadi."""
+def find_movie_links(page, limit=8):
+    """Kalit so'zga mos BARCHA film havolalarini topadi (masalan rus va ingliz tilidagi alohida sahifalar)."""
     try:
         links = page.eval_on_selector_all(
             "a[href]",
@@ -267,11 +267,22 @@ def find_movie_link(page):
             "((e.querySelector('img') || {}).alt || '')}))"
         )
     except Exception:
-        return None
+        return []
+    found, seen = [], set()
     for l in links:
-        if has_keyword(l["text"]) or has_keyword(l["href"]):
-            return l["href"]
-    return None
+        if (has_keyword(l["text"]) or has_keyword(l["href"])) and l["href"] not in seen:
+            seen.add(l["href"])
+            found.append(l["href"])
+    movies = [h for h in found if "/movies/" in h]
+    return (movies or found)[:limit]
+
+
+def page_title(text, fallback):
+    for line in (text or "").split("\n"):
+        line = line.strip()
+        if line and len(line) < 80 and has_keyword(line):
+            return line
+    return fallback
 
 
 def run_check(debug=False):
@@ -290,21 +301,43 @@ def run_check(debug=False):
         )
         page = ctx.new_page()
         home = load(page, SITE_URL, OUT_DIR / "home.png", click_tabs=True)
-        link = find_movie_link(page)
-        movie = None
-        if link:
-            mpage = ctx.new_page()
-            movie = load(mpage, link, OUT_DIR / "movie.png")
+        links = find_movie_links(page)
+        movies = []
+        for i, link in enumerate(links):
+            try:
+                mpage = ctx.new_page()
+                m = load(mpage, link, OUT_DIR / f"movie_{i}.png")
+                mpage.close()
+                movies.append((link, m, OUT_DIR / f"movie_{i}.png"))
+            except Exception as e:
+                print(f"!! {link} ochilmadi: {e}", file=sys.stderr)
         browser.close()
 
-    result = evaluate(home, movie)
-    result["link"] = link or SITE_URL
+    home_res = evaluate(home, None)
+    ticket_pages, listed = [], home_res["listed"]
+    if home_res["tickets"]:
+        ticket_pages.append({"link": SITE_URL, "title": "bosh sahifa", "reason": home_res["reason"], "shot": OUT_DIR / "home.png"})
+    for link, m, shot in movies:
+        r = evaluate(None, m)
+        listed = listed or r["listed"]
+        if r["tickets"]:
+            ticket_pages.append({"link": link, "title": page_title(m["text"], link), "reason": r["reason"], "shot": shot})
+    movie = movies[0][1] if movies else None
+    result = {
+        "listed": listed,
+        "tickets": bool(ticket_pages),
+        "ticket_pages": ticket_pages,
+        "evidence": home_res["evidence"],
+        "reason": "; ".join(f"{t['title']}: {t['reason']}" for t in ticket_pages),
+        "link": links[0] if links else SITE_URL,
+        "links": links,
+    }
     if debug:
         (OUT_DIR / "home.txt").write_text(home["text"], encoding="utf-8")
         (OUT_DIR / "home_api_urls.txt").write_text("\n".join(u for u, _ in home["bodies"]), encoding="utf-8")
-        if movie:
-            (OUT_DIR / "movie.txt").write_text(movie["text"], encoding="utf-8")
-        print(json.dumps(result, ensure_ascii=False, indent=2))
+        for i, (lk, m, _) in enumerate(movies):
+            (OUT_DIR / f"movie_{i}.txt").write_text(f"{lk}\n\n{m['text']}", encoding="utf-8")
+        print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
         print("API so'rovlari:", *[u for u, _ in home["bodies"]], sep="\n  ")
     return result
 
@@ -345,20 +378,23 @@ def once(debug=False):
     print(f"[{stamp}] listed={res['listed']} tickets={res['tickets']} {res['reason']}")
 
     if res["tickets"]:
-        if st["ticket_alerts"] < TICKET_ALERT_REPEATS:
-            st["ticket_alerts"] += 1
-            tg_send(
-                "🚨🎟 BILETLAR CHIQDI! Avengers: Doomsday\n"
-                f"{res['reason']}\n\nDARHOL OLING: {res['link']}\n"
-                f"(Ogohlantirish {st['ticket_alerts']}/{TICKET_ALERT_REPEATS})",
-                OUT_DIR / "movie.png",
-            )
+        alerts = st.setdefault("alerts", {})
+        for t in res["ticket_pages"]:
+            n = alerts.get(t["link"], 0)
+            if n < TICKET_ALERT_REPEATS:
+                alerts[t["link"]] = n + 1
+                tg_send(
+                    f"🚨🎟 BILETLAR CHIQDI! {t['title']}\n"
+                    f"{t['reason']}\n\nDARHOL OLING: {t['link']}\n"
+                    f"(Ogohlantirish {n + 1}/{TICKET_ALERT_REPEATS})",
+                    t["shot"],
+                )
         st["listed_notified"] = True
     elif res["listed"] and not st["listed_notified"]:
         st["listed_notified"] = True
         tg_send(
-            "👀 Avengers: Doomsday cinematica.uz da PAYDO BO'LDI, lekin seans/bilet hali aniqlanmadi.\n"
-            f"Qarang: {res['link']}\n\n«{res['evidence']}»\n\n"
+            "👀 Avengers filmi cinematica.uz da PAYDO BO'LDI, lekin seans/bilet hali aniqlanmadi.\n"
+            f"Kuzatilayotgan sahifalar:\n" + "\n".join(res["links"]) + f"\n\n«{res['evidence']}»\n\n"
             "Men kuzatishda davom etaman, bilet aniqlansa alohida xabar beraman.",
             OUT_DIR / "home.png",
         )
